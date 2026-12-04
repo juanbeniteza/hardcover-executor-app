@@ -45,6 +45,9 @@ export const Library = object({
 
 export const FindInLibrary = object({
   query: string(),
+  totalMatches: number({ description: "Library entries whose title matched; books holds at most `limit` of them" }),
+  scanned: number({ description: "Library entries whose titles were checked" }),
+  complete: boolean({ description: "False if the scan stopped early (very large library or time budget)" }),
   books: array(LibraryBook),
 });
 

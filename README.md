@@ -22,7 +22,11 @@ GraphQL `query`, and the token only needs read scopes.
 | `library`          | Books with one status (`want_to_read` … `did_not_finish`), paged with `limit`/`offset`    |
 | `recentlyFinished` | Finished reads by `finished_at` desc, optional `since` date                               |
 | `readingStats`     | Count per status; for a year: books finished, pages read, average rating                  |
-| `findInLibrary`    | Title search (`_ilike`) within your own library                                           |
+| `findInLibrary`    | Title search within your own library: pages id + title, matches case/accent-insensitively |
+
+Hardcover refuses `_ilike` (403 "ilike and related operations are not permitted on this
+server"), so `findInLibrary` scans the library's titles in pages of 1,000 (20 s budget) and then
+fetches full rows for the matches with `id: { _in: … }`.
 
 ## Connecting
 

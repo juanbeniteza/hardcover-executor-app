@@ -5,8 +5,12 @@ import {
   bookSummary,
   classifyResponse,
   currentRead,
+  failureDetail,
   failureMessage,
-  ilikePattern,
+  formatDetail,
+  matchTitles,
+  normalizeTitle,
+  sanitize,
   isIsoDate,
   progressFor,
   statusCounts,
@@ -190,8 +194,6 @@ test("date and search helpers", () => {
   assert.equal(isIsoDate("2026-02-30"), false);
   assert.equal(isIsoDate("2026-2-3"), false);
   assert.deepEqual(yearRange(2026), { since: "2026-01-01", until: "2026-12-31" });
-  assert.equal(ilikePattern("  dune "), "%dune%");
-  assert.equal(ilikePattern("100%_a\\b"), "%100\\%\\_a\\\\b%");
 });
 
 test("classifyResponse maps Hardcover failures", () => {
@@ -200,13 +202,17 @@ test("classifyResponse maps Hardcover failures", () => {
   assert.deepEqual(classifyResponse(403, { error: "insufficient_scope", scope: "read:library" }), {
     kind: "insufficient_scope",
     scope: "read:library",
+    detail: { error: "insufficient_scope", scope: "read:library" },
   });
   assert.deepEqual(
     classifyResponse(403, { errors: [{ message: "denied", extensions: { code: "insufficient_scope", scope: "read:me" } }] }),
-    { kind: "insufficient_scope", scope: "read:me" },
+    { kind: "insufficient_scope", scope: "read:me", detail: { scope: "read:me", errors: ["insufficient_scope: denied"] } },
   );
-  assert.deepEqual(classifyResponse(403, { error: "request_exceeds_capacity" }), { kind: "over_capacity" });
-  assert.deepEqual(classifyResponse(403, { error: "forbidden" }), { kind: "rejected", status: 403 });
+  assert.deepEqual(classifyResponse(403, { errors: ["request_exceeds_capacity"] }), {
+    kind: "over_capacity",
+    detail: { errors: ["request_exceeds_capacity"] },
+  });
+  assert.deepEqual(classifyResponse(403, {}), { kind: "rejected", status: 403 });
   assert.deepEqual(classifyResponse(429, {}), { kind: "rate_limited" });
   assert.deepEqual(classifyResponse(502, undefined), { kind: "unavailable", status: 502 });
   assert.deepEqual(classifyResponse(200, { errors: [{ message: "field 'x' not found" }] }), {
@@ -216,6 +222,67 @@ test("classifyResponse maps Hardcover failures", () => {
   assert.deepEqual(classifyResponse(200, { errors: [{ message: "Could not verify JWT: JWTExpired" }] }), {
     kind: "unauthorized",
   });
+});
+
+test("the live _ilike refusal is reported with Hardcover's reason", () => {
+  // Shape seen live from findInLibrary's old _ilike query.
+  const failure = classifyResponse(403, { error: "ilike and related operations are not permitted on this server." });
+  assert.deepEqual(failure, {
+    kind: "rejected",
+    status: 403,
+    detail: { error: "ilike and related operations are not permitted on this server." },
+  });
+  assert.equal(
+    failureMessage(failure!),
+    "Hardcover refused the request (HTTP 403). Hardcover said: error=ilike and related operations are not permitted on this server.",
+  );
+});
+
+test("failureDetail picks error, error_description, scope and errors from any shape", () => {
+  assert.deepEqual(
+    failureDetail({ error: "unsupported_operation", error_description: "Filtering on title is not allowed", scope: ["read:library", "read:me"] }),
+    { error: "unsupported_operation", description: "Filtering on title is not allowed", scope: "read:library read:me" },
+  );
+  assert.deepEqual(failureDetail({ error: { code: "forbidden", message: "nope" } }), { error: "forbidden", description: "nope" });
+  assert.deepEqual(failureDetail({ errors: ["a", { message: "b" }, { extensions: { code: "c" } }, "d"] }), {
+    errors: ["a", "b", "c"],
+  });
+  assert.deepEqual(failureDetail("unsupported_operation"), { error: "unsupported_operation" });
+  assert.equal(failureDetail("x".repeat(500)), undefined);
+  assert.equal(failureDetail({ data: null }), undefined);
+  assert.equal(formatDetail({ error: "e", scope: "s", errors: ["x", "y"] }), "error=e; scope=s; errors=[x | y]");
+});
+
+test("details never carry credentials or long blobs", () => {
+  const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjMifQ.c2lnbmF0dXJl";
+  const detail = failureDetail({
+    error: `bad token Bearer ${jwt}`,
+    error_description: `token ${jwt} rejected`,
+    message: "ignored",
+    errors: ["k".repeat(64)],
+  });
+  const text = JSON.stringify(detail);
+  assert.ok(!text.includes(jwt), text);
+  assert.ok(!text.includes("k".repeat(64)), text);
+  assert.equal(detail?.error, "bad token Bearer [redacted]");
+  assert.equal(detail?.description, "token [redacted] rejected");
+  assert.equal(sanitize("a".repeat(500)).length <= 200, true);
+});
+
+test("title matching ignores case, accents and spacing", () => {
+  assert.equal(normalizeTitle("  The Picture of  Dorian GRÄY "), "the picture of dorian gray");
+  const rows = [
+    { id: 1, book: { title: "The Picture of Dorian Gray" } },
+    { id: 2, book: { title: "Fifty Shades of Grey" } },
+    { id: 3, book: { title: "Grayson" } },
+    { id: 4, book: { title: null } },
+    { id: 5, book: null },
+    { id: 3, book: { title: "Grayson" } },
+  ];
+  assert.deepEqual(matchTitles(rows, "gray"), [1, 3]);
+  assert.deepEqual(matchTitles(rows, "GRÁY"), [1, 3]);
+  assert.deepEqual(matchTitles(rows, "dorian  gray"), [1]);
+  assert.deepEqual(matchTitles(rows, "   "), []);
 });
 
 test("failure messages name the missing scope", () => {

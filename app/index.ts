@@ -14,21 +14,26 @@ import {
 import {
   CURRENTLY_READING_QUERY,
   FINISHED_READS_QUERY,
-  FIND_IN_LIBRARY_QUERY,
   HARDCOVER_GRAPHQL_URL,
   HARDCOVER_USER_AGENT,
   LIBRARY_QUERY,
   LIBRARY_STATUS_KEYS,
+  LIBRARY_TITLES_QUERY,
+  MAX_TITLE_SCAN_PAGES,
   MAX_ROWS_PER_PAGE,
   MAX_STATS_PAGES,
   ME_QUERY,
+  TITLE_SCAN_BUDGET_MS,
+  TITLE_SCAN_PAGE_SIZE,
+  USER_BOOKS_BY_ID_QUERY,
   STATUS_COUNTS_QUERY,
   bookSummary,
   classifyResponse,
   compact,
   failureMessage,
-  ilikePattern,
   isIsoDate,
+  matchTitles,
+  normalizeTitle,
   progressFor,
   statusCounts,
   statusIdFromKey,
@@ -116,7 +121,8 @@ async function readBody(response: Response): Promise<unknown> {
   try {
     return JSON.parse(raw) as unknown;
   } catch {
-    return undefined;
+    // A short non-JSON body is usually a bare error code; failureDetail sanitizes it.
+    return raw.length <= 200 ? raw : undefined;
   }
 }
 
@@ -250,7 +256,7 @@ export const findInLibrary = query(
   {
     title: "Find in library",
     description:
-      "Search your own Hardcover library by book title (case-insensitive substring match). Returns matching books with their reading status, rating and dates. Does not search the wider Hardcover catalog.",
+      "Search your own Hardcover library by book title (case- and accent-insensitive substring match). Returns matching books, most recently added first, with reading status, rating and dates. Scans your library's titles, so large libraries take a few requests. Does not search the wider Hardcover catalog.",
     input: object({
       title: string({ minLength: 1, description: "Part of the book title, e.g. 'dune'" }),
       limit: number({ description: "Maximum results, 1–50 (default 20)" }).default(20),
@@ -259,12 +265,40 @@ export const findInLibrary = query(
   },
   async (ctx: Context, { title, limit }) => {
     const term = title.trim();
-    if (term === "") throw new Error("title must not be empty.");
-    const user = await me<{ user_books: RawUserBook[] }>(ctx, FIND_IN_LIBRARY_QUERY, {
-      pattern: ilikePattern(term),
-      limit: intInRange("limit", limit, 1, 50),
+    if (normalizeTitle(term) === "") throw new Error("title must not be empty.");
+    const max = intInRange("limit", limit, 1, 50);
+    // Hardcover refuses _ilike, so scan id + title pages and match here.
+    const started = Date.now();
+    const matched: number[] = [];
+    let scanned = 0;
+    let complete = false;
+    for (let page = 0; page < MAX_TITLE_SCAN_PAGES; page += 1) {
+      if (page > 0 && Date.now() - started > TITLE_SCAN_BUDGET_MS) break;
+      const user = await me<{ user_books: Array<{ id: number; book: { title?: string | null } | null }> }>(
+        ctx,
+        LIBRARY_TITLES_QUERY,
+        { limit: TITLE_SCAN_PAGE_SIZE, offset: page * TITLE_SCAN_PAGE_SIZE },
+      );
+      scanned += user.user_books.length;
+      for (const id of matchTitles(user.user_books, term)) if (!matched.includes(id)) matched.push(id);
+      if (user.user_books.length < TITLE_SCAN_PAGE_SIZE) {
+        complete = true;
+        break;
+      }
+    }
+    const totalMatches = matched.length;
+    if (totalMatches === 0) return { query: term, totalMatches, scanned, complete, books: [] };
+    // Details for every match (sorted by date added), then keep the first `limit`.
+    const details = await me<{ user_books: RawUserBook[] }>(ctx, USER_BOOKS_BY_ID_QUERY, {
+      ids: matched.slice(0, 200),
     });
-    return { query: term, books: user.user_books.map(libraryBook) };
+    return {
+      query: term,
+      totalMatches,
+      scanned,
+      complete,
+      books: details.user_books.slice(0, max).map(libraryBook),
+    };
   },
 );
 

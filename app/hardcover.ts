@@ -12,6 +12,12 @@ export const HARDCOVER_USER_AGENT = "hardcover-executor-app/0.1 (Executor app; r
 export const MAX_ROWS_PER_PAGE = 1000;
 /** Safety cap on pages fetched for one year's stats (25,000 reads). */
 export const MAX_STATS_PAGES = 25;
+/** Rows per page when scanning library titles for `findInLibrary`. */
+export const TITLE_SCAN_PAGE_SIZE = 1000;
+/** Safety cap on title-scan pages (25,000 library entries). */
+export const MAX_TITLE_SCAN_PAGES = 25;
+/** Stop scanning after this long, well inside Hardcover's 30 s query timeout and the call budget. */
+export const TITLE_SCAN_BUDGET_MS = 20_000;
 
 // ---------------------------------------------------------------------------
 // Statuses
@@ -117,14 +123,30 @@ query HardcoverLibrary($statusId: Int!, $limit: Int!, $offset: Int!) {
   }
 }`;
 
-export const FIND_IN_LIBRARY_QUERY = `
-query HardcoverFindInLibrary($pattern: String!, $limit: Int!) {
+/**
+ * Hardcover refuses `_ilike` and related operators ("not permitted on this
+ * server"), so title search pages through the user's own library, id and title
+ * only, and matches in app code.
+ */
+export const LIBRARY_TITLES_QUERY = `
+query HardcoverLibraryTitles($limit: Int!, $offset: Int!) {
+  me {
+    id
+    user_books(order_by: { id: asc }, limit: $limit, offset: $offset) {
+      id
+      book { title }
+    }
+  }
+}`;
+
+/** Full rows for the user books a title search matched. */
+export const USER_BOOKS_BY_ID_QUERY = `
+query HardcoverUserBooksById($ids: [Int!]!) {
   me {
     id
     user_books(
-      where: { book: { title: { _ilike: $pattern } } }
+      where: { id: { _in: $ids } }
       order_by: [{ date_added: desc }, { id: desc }]
-      limit: $limit
     ) {
       id
       status_id
@@ -187,7 +209,8 @@ export const ALL_DOCUMENTS = {
   ME_QUERY,
   CURRENTLY_READING_QUERY,
   LIBRARY_QUERY,
-  FIND_IN_LIBRARY_QUERY,
+  LIBRARY_TITLES_QUERY,
+  USER_BOOKS_BY_ID_QUERY,
   FINISHED_READS_QUERY,
   STATUS_COUNTS_QUERY,
 } as const;
@@ -447,22 +470,120 @@ export function yearRange(year: number): { since: string; until: string } {
   return { since: `${year}-01-01`, until: `${year}-12-31` };
 }
 
-/** `%term%` for `_ilike`, with the term's own `%`, `_` and `\` matched literally. */
-export function ilikePattern(term: string): string {
-  return `%${term.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+/** Lowercase, accents removed, whitespace collapsed: "  Dorian  GRÄY" → "dorian gray". */
+export function normalizeTitle(value: string): string {
+  return value
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** Ids of library rows whose book title contains `term`, ignoring case and accents, in input order. */
+export function matchTitles(
+  rows: ReadonlyArray<{ id: number; book?: { title?: string | null } | null }>,
+  term: string,
+): number[] {
+  const needle = normalizeTitle(term);
+  if (needle === "") return [];
+  const ids: number[] = [];
+  for (const row of rows) {
+    const title = row.book?.title;
+    if (typeof title === "string" && normalizeTitle(title).includes(needle) && !ids.includes(row.id)) ids.push(row.id);
+  }
+  return ids;
 }
 
 // ---------------------------------------------------------------------------
 // Responses
 
+/** What Hardcover said about a refusal: short, sanitized fields only, never the raw body. */
+export interface FailureDetail {
+  error?: string;
+  description?: string;
+  scope?: string;
+  errors?: string[];
+}
+
 export type HardcoverFailure =
   | { kind: "unauthorized" }
-  | { kind: "insufficient_scope"; scope?: string }
-  | { kind: "over_capacity" }
+  | { kind: "insufficient_scope"; scope?: string; detail?: FailureDetail }
+  | { kind: "over_capacity"; detail?: FailureDetail }
   | { kind: "rate_limited" }
   | { kind: "unavailable"; status: number }
-  | { kind: "rejected"; status: number }
+  | { kind: "rejected"; status: number; detail?: FailureDetail }
   | { kind: "graphql"; message: string };
+
+const DETAIL_MAX = 200;
+
+/** Shorten a service-provided string and blank out anything shaped like a credential. */
+export function sanitize(text: string): string {
+  return text
+    .replace(/bearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/eyJ[\w-]+\.[\w-]+(?:\.[\w-]*)?/g, "[redacted]")
+    .replace(/[A-Za-z0-9_\-+/=.]{40,}/g, "[redacted]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, DETAIL_MAX);
+}
+
+function str(value: unknown): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? sanitize(value) : undefined;
+}
+
+function scopeOf(value: unknown): string | undefined {
+  if (Array.isArray(value) && value.length > 0 && value.every((s) => typeof s === "string"))
+    return sanitize(value.join(" "));
+  return str(value);
+}
+
+/** One GraphQL-style error entry as `code: message`. */
+function describeError(entry: unknown): string | undefined {
+  if (typeof entry === "string") return str(entry);
+  if (entry === null || typeof entry !== "object") return undefined;
+  const e = entry as Record<string, unknown>;
+  const ext = (e.extensions ?? {}) as Record<string, unknown>;
+  const code = str(ext.code) ?? str(e.code) ?? str(e.error);
+  const message = str(e.message) ?? str(e.error_description) ?? str(e.description);
+  if (code !== undefined && message !== undefined && code !== message) return sanitize(`${code}: ${message}`);
+  return code ?? message;
+}
+
+function compactDetail(detail: FailureDetail): FailureDetail | undefined {
+  const out = compact({ ...detail }) as FailureDetail;
+  return Object.keys(out).length === 0 ? undefined : out;
+}
+
+/**
+ * The parts of a Hardcover error body worth showing: `error`, `error_description`
+ * (or `message`), `scope`, and up to three `errors` entries, wherever they sit.
+ * `body` is parsed JSON, or a short non-JSON text body.
+ */
+export function failureDetail(body: unknown): FailureDetail | undefined {
+  if (typeof body === "string") return body.length <= DETAIL_MAX ? compactDetail({ error: str(body) }) : undefined;
+  if (body === null || typeof body !== "object") return undefined;
+  const r = body as Record<string, unknown>;
+  const detail: FailureDetail = {};
+  if (typeof r.error === "string") detail.error = str(r.error);
+  else if (r.error !== null && typeof r.error === "object") {
+    const e = r.error as Record<string, unknown>;
+    detail.error = str(e.code) ?? str(e.error) ?? str(e.type);
+    detail.description = str(e.message) ?? str(e.description) ?? str(e.error_description);
+    detail.scope = scopeOf(e.scope);
+  }
+  detail.description ??= str(r.error_description) ?? str(r.message) ?? str(r.description);
+  detail.scope ??= scopeOf(r.scope) ?? scopeOf(r.required_scope) ?? scopeOf(r.missing_scope);
+  if (Array.isArray(r.errors)) {
+    const entries = r.errors.slice(0, 3).map(describeError).filter((x): x is string => x !== undefined);
+    if (entries.length > 0) detail.errors = entries;
+  }
+  if (detail.scope === undefined) {
+    const nested = findField(body).scope;
+    if (nested !== undefined) detail.scope = sanitize(nested);
+  }
+  return compactDetail(detail);
+}
 
 function findField(value: unknown, depth = 0): { scope?: string; code?: string } {
   if (depth > 4 || value === null || typeof value !== "object") return {};
@@ -496,30 +617,54 @@ function mentions(body: unknown, needle: string): boolean {
   }
 }
 
+function withDetail<T extends object>(failure: T, detail: FailureDetail | undefined): T & { detail?: FailureDetail } {
+  return detail === undefined ? failure : { ...failure, detail };
+}
+
 /**
  * Classify a Hardcover response. Returns `undefined` when `body.data` can be
- * used. `body` is the parsed JSON body, or undefined when it was not JSON.
+ * used. `body` is the parsed JSON body, a short text body, or undefined.
  */
 export function classifyResponse(status: number, body: unknown): HardcoverFailure | undefined {
   if (status === 401) return { kind: "unauthorized" };
   if (status === 429) return { kind: "rate_limited" };
   if (status >= 500) return { kind: "unavailable", status };
   const fields = findField(body);
-  if (fields.code === "insufficient_scope" || mentions(body, "insufficient_scope"))
-    return fields.scope === undefined ? { kind: "insufficient_scope" } : { kind: "insufficient_scope", scope: fields.scope };
+  const detail = failureDetail(body);
+  if (fields.code === "insufficient_scope" || mentions(body, "insufficient_scope")) {
+    const scope = detail?.scope ?? (fields.scope === undefined ? undefined : sanitize(fields.scope));
+    return withDetail(scope === undefined ? { kind: "insufficient_scope" as const } : { kind: "insufficient_scope" as const, scope }, detail);
+  }
   if (fields.code === "request_exceeds_capacity" || mentions(body, "request_exceeds_capacity"))
-    return { kind: "over_capacity" };
-  if (status < 200 || status >= 300) return { kind: "rejected", status };
+    return withDetail({ kind: "over_capacity" as const }, detail);
+  if (status < 200 || status >= 300) return withDetail({ kind: "rejected" as const, status }, detail);
   const record = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : undefined;
   const errors = record?.errors;
   if (Array.isArray(errors) && errors.length > 0) {
     const first = errors[0] as { message?: unknown } | undefined;
     const message = typeof first?.message === "string" ? first.message : "Unknown GraphQL error";
     if (/invalid.*jwt|jwt.*(expired|invalid)|unauthori[sz]ed/i.test(message)) return { kind: "unauthorized" };
-    return { kind: "graphql", message: message.slice(0, 300) };
+    return { kind: "graphql", message: sanitize(describeError(errors[0]) ?? message) };
   }
-  if (record === undefined || record.data === null || typeof record.data !== "object") return { kind: "rejected", status };
+  if (record === undefined || record.data === null || typeof record.data !== "object")
+    return withDetail({ kind: "rejected" as const, status }, detail);
   return undefined;
+}
+
+/** `error=…; description=…; scope=…; errors=[…]`, or empty. */
+export function formatDetail(detail: FailureDetail | undefined): string {
+  if (detail === undefined) return "";
+  const parts: string[] = [];
+  if (detail.error !== undefined) parts.push(`error=${detail.error}`);
+  if (detail.description !== undefined) parts.push(`description=${detail.description}`);
+  if (detail.scope !== undefined) parts.push(`scope=${detail.scope}`);
+  if (detail.errors !== undefined) parts.push(`errors=[${detail.errors.join(" | ")}]`);
+  return parts.join("; ");
+}
+
+function suffix(detail: FailureDetail | undefined): string {
+  const text = formatDetail(detail);
+  return text === "" ? "" : ` Hardcover said: ${text.replace(/[.\s]+$/, "")}.`;
 }
 
 /** A message for people and agents. Never contains a credential or a raw body. */
@@ -528,17 +673,20 @@ export function failureMessage(failure: HardcoverFailure): string {
     case "unauthorized":
       return "Hardcover rejected the API token (401). It may be expired or revoked: create a new one at https://hardcover.app/account/api and reconnect the Hardcover account in Executor.";
     case "insufficient_scope":
-      return failure.scope === undefined
-        ? "The Hardcover API token is missing a required scope. Create a token with read:me, read:library and read:catalog and reconnect."
-        : `The Hardcover API token is missing the "${failure.scope}" scope. Create a token that includes ${failure.scope} (with read:me, read:library and read:catalog) and reconnect.`;
+      return (
+        (failure.scope === undefined
+          ? "The Hardcover API token is missing a required scope. Create a token with read:me, read:library and read:catalog and reconnect."
+          : `The Hardcover API token is missing the "${failure.scope}" scope. Create a token that includes ${failure.scope} (with read:me, read:library and read:catalog) and reconnect.`) +
+        suffix(failure.detail)
+      );
     case "over_capacity":
-      return "Hardcover refused the request as too large (request_exceeds_capacity). Try a smaller limit.";
+      return `Hardcover refused the request as too large (request_exceeds_capacity). Try a smaller limit.${suffix(failure.detail)}`;
     case "rate_limited":
       return "Hardcover is rate limiting requests. Try again in a minute.";
     case "unavailable":
       return `Hardcover is unavailable right now (HTTP ${failure.status}). Try again later.`;
     case "rejected":
-      return `Hardcover refused the request (HTTP ${failure.status}).`;
+      return `Hardcover refused the request (HTTP ${failure.status}).${suffix(failure.detail)}`;
     case "graphql":
       return `Hardcover API error: ${failure.message}`;
   }
