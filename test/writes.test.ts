@@ -116,6 +116,9 @@ test("progress needs exactly one of page or seconds, and an open read", () => {
   refused(() => planProgress(entry(), {}), /exactly one of page/);
   refused(() => planProgress(entry(), { page: 1, seconds: 2 }), /exactly one of page/);
   refused(() => planProgress(entry(), { page: -1 }), /whole number of 0 or more/);
+  // Optional inputs may arrive as null from agents; null means absent.
+  assert.equal(planProgress(entry(), { page: 120, seconds: null, confirmFinish: null }).value, 120);
+  refused(() => planProgress(entry(), { page: null, seconds: null }), /exactly one of page/);
   refused(() => planProgress(entry({ user_book_reads: [] }), { page: 5 }), /no open read.*currently_reading first/);
 });
 

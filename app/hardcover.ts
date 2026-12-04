@@ -858,10 +858,11 @@ export interface WriteEntry {
   }> | null;
 }
 
+/** Optional tool inputs may arrive as null; null means absent. */
 export interface ProgressInput {
-  page?: number;
-  seconds?: number;
-  confirmFinish?: boolean;
+  page?: number | null;
+  seconds?: number | null;
+  confirmFinish?: boolean | null;
 }
 
 export interface ProgressPlan {
@@ -893,10 +894,12 @@ export function planProgress(entry: WriteEntry, input: ProgressInput): ProgressP
     throw new WriteRefused(
       `'${title}' has no open read to update. Set its status to currently_reading first (setStatus), then update progress.`,
     );
-  if ((input.page === undefined) === (input.seconds === undefined))
+  const page = input.page ?? undefined;
+  const seconds = input.seconds ?? undefined;
+  if ((page === undefined) === (seconds === undefined))
     throw new WriteRefused("Give exactly one of page (for print and ebooks) or seconds (for audiobooks).");
-  const unit: "page" | "seconds" = input.page !== undefined ? "page" : "seconds";
-  const value = (input.page ?? input.seconds) as number;
+  const unit: "page" | "seconds" = page !== undefined ? "page" : "seconds";
+  const value = (page ?? seconds) as number;
   if (!Number.isInteger(value) || value < 0) throw new WriteRefused(`${unit} must be a whole number of 0 or more.`);
   const total =
     unit === "page"
