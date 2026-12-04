@@ -1,0 +1,14 @@
+{
+  "name": "hardcover-executor-app-dev",
+  "private": true,
+  "type": "module",
+  "description": "Checks and tests for the Hardcover Executor app in ./app",
+  "scripts": {
+    "typecheck": "cd app && npx -y -p typescript@7 tsc --ignoreConfig --noEmit --strict --skipLibCheck --module nodenext --moduleResolution nodenext --target es2022 --jsx react-jsx index.ts ui/main.tsx ui/assets.d.ts",
+    "validate:graphql": "node scripts/validate-graphql.mjs",
+    "test": "node --test test/"
+  },
+  "devDependencies": {
+    "graphql": "16.11.0"
+  }
+}

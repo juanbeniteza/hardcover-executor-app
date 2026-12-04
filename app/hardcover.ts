@@ -1,0 +1,545 @@
+/**
+ * Hardcover GraphQL documents, raw response types and pure mapping helpers.
+ *
+ * This module has no imports so tests can load it directly. Every document is
+ * read-only (`query` operations only) and is validated against Hardcover's
+ * published schema by `scripts/validate-graphql.mjs`.
+ */
+
+export const HARDCOVER_GRAPHQL_URL = "https://api.hardcover.app/v1/graphql";
+export const HARDCOVER_USER_AGENT = "hardcover-executor-app/0.1 (Executor app; read-only)";
+/** Hardcover silently cuts `user_book_reads` results above this size. */
+export const MAX_ROWS_PER_PAGE = 1000;
+/** Safety cap on pages fetched for one year's stats (25,000 reads). */
+export const MAX_STATS_PAGES = 25;
+
+// ---------------------------------------------------------------------------
+// Statuses
+
+export const STATUSES = [
+  { id: 1, key: "want_to_read", label: "Want to Read" },
+  { id: 2, key: "currently_reading", label: "Currently Reading" },
+  { id: 3, key: "read", label: "Read" },
+  { id: 4, key: "paused", label: "Paused" },
+  { id: 5, key: "did_not_finish", label: "Did Not Finish" },
+  { id: 6, key: "ignored", label: "Ignored" },
+] as const;
+
+export type StatusKey = (typeof STATUSES)[number]["key"];
+/** Statuses a caller may ask the `library` tool for. "ignored" is left out on purpose. */
+export const LIBRARY_STATUS_KEYS = [
+  "want_to_read",
+  "currently_reading",
+  "read",
+  "paused",
+  "did_not_finish",
+] as const satisfies readonly StatusKey[];
+export type LibraryStatusKey = (typeof LIBRARY_STATUS_KEYS)[number];
+
+export function statusIdFromKey(key: string): number | undefined {
+  return STATUSES.find((status) => status.key === key)?.id;
+}
+
+export function statusKeyFromId(id: number): StatusKey | "unknown" {
+  return STATUSES.find((status) => status.id === id)?.key ?? "unknown";
+}
+
+export function statusLabelFromId(id: number): string {
+  return STATUSES.find((status) => status.id === id)?.label ?? `Status ${id}`;
+}
+
+// ---------------------------------------------------------------------------
+// GraphQL documents (queries only)
+
+const BOOK_FIELDS = `
+  id
+  title
+  slug
+  pages
+  image { url }
+  contributions(limit: 5) { contribution author { name } }
+`;
+
+export const ME_QUERY = `
+query HardcoverMe {
+  me {
+    id
+    username
+  }
+}`;
+
+export const CURRENTLY_READING_QUERY = `
+query HardcoverCurrentlyReading($limit: Int!) {
+  me {
+    id
+    user_books(
+      where: { status_id: { _eq: 2 } }
+      order_by: { updated_at: desc_nulls_last }
+      limit: $limit
+    ) {
+      id
+      status_id
+      rating
+      date_added
+      book { ${BOOK_FIELDS} }
+      edition { pages audio_seconds }
+      user_book_reads(order_by: { id: desc }, limit: 5) {
+        started_at
+        finished_at
+        progress
+        progress_pages
+        progress_seconds
+        edition { pages audio_seconds }
+      }
+    }
+  }
+}`;
+
+export const LIBRARY_QUERY = `
+query HardcoverLibrary($statusId: Int!, $limit: Int!, $offset: Int!) {
+  me {
+    id
+    user_books(
+      where: { status_id: { _eq: $statusId } }
+      order_by: [{ date_added: desc }, { id: desc }]
+      limit: $limit
+      offset: $offset
+    ) {
+      id
+      status_id
+      rating
+      date_added
+      first_read_date
+      last_read_date
+      read_count
+      book { ${BOOK_FIELDS} }
+    }
+  }
+}`;
+
+export const FIND_IN_LIBRARY_QUERY = `
+query HardcoverFindInLibrary($pattern: String!, $limit: Int!) {
+  me {
+    id
+    user_books(
+      where: { book: { title: { _ilike: $pattern } } }
+      order_by: [{ date_added: desc }, { id: desc }]
+      limit: $limit
+    ) {
+      id
+      status_id
+      rating
+      date_added
+      first_read_date
+      last_read_date
+      read_count
+      book { ${BOOK_FIELDS} }
+    }
+  }
+}`;
+
+export const FINISHED_READS_QUERY = `
+query HardcoverFinishedReads(
+  $userId: Int!
+  $since: date!
+  $until: date!
+  $limit: Int!
+  $offset: Int!
+) {
+  user_book_reads(
+    where: {
+      user_book: { user_id: { _eq: $userId } }
+      finished_at: { _gte: $since, _lte: $until }
+    }
+    order_by: [{ finished_at: desc }, { id: desc }]
+    limit: $limit
+    offset: $offset
+  ) {
+    id
+    started_at
+    finished_at
+    edition { pages audio_seconds }
+    user_book {
+      id
+      status_id
+      rating
+      edition { pages audio_seconds }
+      book { ${BOOK_FIELDS} }
+    }
+  }
+}`;
+
+export const STATUS_COUNTS_QUERY = `
+query HardcoverStatusCounts {
+  me {
+    id
+    username
+    want_to_read: user_books_aggregate(where: { status_id: { _eq: 1 } }) { aggregate { count } }
+    currently_reading: user_books_aggregate(where: { status_id: { _eq: 2 } }) { aggregate { count } }
+    read: user_books_aggregate(where: { status_id: { _eq: 3 } }) { aggregate { count } }
+    paused: user_books_aggregate(where: { status_id: { _eq: 4 } }) { aggregate { count } }
+    did_not_finish: user_books_aggregate(where: { status_id: { _eq: 5 } }) { aggregate { count } }
+  }
+}`;
+
+/** Every document the app sends, for schema validation. */
+export const ALL_DOCUMENTS = {
+  ME_QUERY,
+  CURRENTLY_READING_QUERY,
+  LIBRARY_QUERY,
+  FIND_IN_LIBRARY_QUERY,
+  FINISHED_READS_QUERY,
+  STATUS_COUNTS_QUERY,
+} as const;
+
+// ---------------------------------------------------------------------------
+// Raw response shapes (only the fields the documents select)
+
+export type RawNumeric = number | string | null | undefined;
+
+export interface RawEdition {
+  pages?: number | null;
+  audio_seconds?: number | null;
+}
+
+export interface RawBook {
+  id: number;
+  title?: string | null;
+  slug?: string | null;
+  pages?: number | null;
+  image?: { url?: string | null } | null;
+  contributions?: Array<{ contribution?: string | null; author?: { name?: string | null } | null }> | null;
+}
+
+export interface RawRead {
+  id?: number;
+  started_at?: string | null;
+  finished_at?: string | null;
+  progress?: RawNumeric;
+  progress_pages?: number | null;
+  progress_seconds?: number | null;
+  edition?: RawEdition | null;
+}
+
+export interface RawUserBook {
+  id: number;
+  status_id: number;
+  rating?: RawNumeric;
+  date_added?: string | null;
+  first_read_date?: string | null;
+  last_read_date?: string | null;
+  read_count?: number | null;
+  book: RawBook;
+  edition?: RawEdition | null;
+  user_book_reads?: RawRead[] | null;
+}
+
+export interface RawFinishedRead extends RawRead {
+  user_book: Omit<RawUserBook, "user_book_reads" | "date_added"> & { date_added?: string | null };
+}
+
+export interface RawStatusCounts {
+  id: number;
+  username?: string | null;
+  want_to_read: { aggregate: { count: number } | null };
+  currently_reading: { aggregate: { count: number } | null };
+  read: { aggregate: { count: number } | null };
+  paused: { aggregate: { count: number } | null };
+  did_not_finish: { aggregate: { count: number } | null };
+}
+
+// ---------------------------------------------------------------------------
+// Mapping helpers
+
+export function toNumber(value: RawNumeric): number | undefined {
+  if (value === null || value === undefined || value === "") return undefined;
+  const n = typeof value === "number" ? value : Number(value);
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function positive(value: number | null | undefined): number | undefined {
+  return typeof value === "number" && Number.isFinite(value) && value > 0 ? value : undefined;
+}
+
+function text(value: string | null | undefined): string | undefined {
+  return typeof value === "string" && value.trim() !== "" ? value : undefined;
+}
+
+/** Remove keys whose value is undefined, so outputs are plain JSON. */
+export function compact<T extends Record<string, unknown>>(value: T): T {
+  const out: Record<string, unknown> = {};
+  for (const [key, v] of Object.entries(value)) if (v !== undefined) out[key] = v;
+  return out as T;
+}
+
+export function authorsOf(book: RawBook): string[] {
+  const contributions = book.contributions ?? [];
+  const primary = contributions.filter(
+    (c) => c.contribution === null || c.contribution === undefined || c.contribution === "" || c.contribution === "Author",
+  );
+  const chosen = primary.length > 0 ? primary : contributions;
+  const names: string[] = [];
+  for (const c of chosen) {
+    const name = text(c.author?.name);
+    if (name !== undefined && !names.includes(name)) names.push(name);
+  }
+  return names;
+}
+
+export interface BookSummary {
+  userBookId: number;
+  bookId: number;
+  title: string;
+  authors: string[];
+  coverUrl?: string;
+  url?: string;
+}
+
+export function bookSummary(userBook: { id: number; book: RawBook }): BookSummary {
+  const slug = text(userBook.book.slug);
+  return compact({
+    userBookId: userBook.id,
+    bookId: userBook.book.id,
+    title: text(userBook.book.title) ?? "Untitled",
+    authors: authorsOf(userBook.book),
+    coverUrl: text(userBook.book.image?.url),
+    url: slug === undefined ? undefined : `https://hardcover.app/books/${slug}`,
+  });
+}
+
+/** Page count of a read: the read's edition, then the library edition, then the book. */
+export function totalPages(
+  read: Pick<RawRead, "edition"> | undefined,
+  userBook: { edition?: RawEdition | null; book: Pick<RawBook, "pages"> },
+): number | undefined {
+  return positive(read?.edition?.pages) ?? positive(userBook.edition?.pages) ?? positive(userBook.book.pages);
+}
+
+function totalAudioSeconds(
+  read: Pick<RawRead, "edition"> | undefined,
+  userBook: { edition?: RawEdition | null },
+): number | undefined {
+  return positive(read?.edition?.audio_seconds) ?? positive(userBook.edition?.audio_seconds);
+}
+
+/** The read in progress: the newest one without `finished_at`, else the newest one. */
+export function currentRead(reads: readonly RawRead[] | null | undefined): RawRead | undefined {
+  const list = reads ?? [];
+  return list.find((r) => r.finished_at === null || r.finished_at === undefined) ?? list[0];
+}
+
+function clampPercent(value: number): number {
+  return Math.round(Math.min(100, Math.max(0, value)) * 10) / 10;
+}
+
+export interface Progress {
+  pages?: number;
+  progressPages?: number;
+  progressSeconds?: number;
+  audioSeconds?: number;
+  progressPercent?: number;
+  startedAt?: string;
+}
+
+/**
+ * Progress of a currently-reading book. Percent comes from pages read over the
+ * page count (read edition → library edition → book), then from listened
+ * seconds over the audiobook length, then from Hardcover's own `progress`
+ * value, which is read as a 0–100 percentage.
+ */
+export function progressFor(userBook: Pick<RawUserBook, "edition" | "book" | "user_book_reads">): Progress {
+  const read = currentRead(userBook.user_book_reads);
+  const pages = totalPages(read, userBook);
+  const audioSeconds = totalAudioSeconds(read, userBook);
+  const progressPages = typeof read?.progress_pages === "number" && read.progress_pages >= 0 ? read.progress_pages : undefined;
+  const progressSeconds =
+    typeof read?.progress_seconds === "number" && read.progress_seconds >= 0 ? read.progress_seconds : undefined;
+  let progressPercent: number | undefined;
+  if (progressPages !== undefined && pages !== undefined) progressPercent = clampPercent((progressPages / pages) * 100);
+  else if (progressSeconds !== undefined && audioSeconds !== undefined)
+    progressPercent = clampPercent((progressSeconds / audioSeconds) * 100);
+  else {
+    const raw = toNumber(read?.progress);
+    if (raw !== undefined) progressPercent = clampPercent(raw);
+  }
+  return compact({
+    pages,
+    progressPages,
+    progressSeconds,
+    audioSeconds,
+    progressPercent,
+    startedAt: text(read?.started_at),
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Stats
+
+export interface StatusCounts {
+  wantToRead: number;
+  currentlyReading: number;
+  read: number;
+  paused: number;
+  didNotFinish: number;
+  total: number;
+}
+
+export function statusCounts(raw: RawStatusCounts): StatusCounts {
+  const n = (v: { aggregate: { count: number } | null }) => v.aggregate?.count ?? 0;
+  const counts = {
+    wantToRead: n(raw.want_to_read),
+    currentlyReading: n(raw.currently_reading),
+    read: n(raw.read),
+    paused: n(raw.paused),
+    didNotFinish: n(raw.did_not_finish),
+  };
+  return { ...counts, total: Object.values(counts).reduce((a, b) => a + b, 0) };
+}
+
+export interface YearStats {
+  booksFinished: number;
+  readsFinished: number;
+  pagesRead: number;
+  readsWithoutPageCount: number;
+  averageRating?: number;
+  ratedBooks: number;
+}
+
+/**
+ * Stats over a year's finished reads. A book finished twice counts once in
+ * `booksFinished` and in the rating average, but its pages count per read.
+ */
+export function yearStats(reads: readonly RawFinishedRead[]): YearStats {
+  const books = new Map<number, number | undefined>();
+  let pagesRead = 0;
+  let readsWithoutPageCount = 0;
+  for (const read of reads) {
+    books.set(read.user_book.id, toNumber(read.user_book.rating));
+    const pages = totalPages(read, read.user_book);
+    if (pages === undefined) readsWithoutPageCount += 1;
+    else pagesRead += pages;
+  }
+  const ratings = [...books.values()].filter((r): r is number => r !== undefined && r > 0);
+  const averageRating =
+    ratings.length === 0 ? undefined : Math.round((ratings.reduce((a, b) => a + b, 0) / ratings.length) * 100) / 100;
+  return compact({
+    booksFinished: books.size,
+    readsFinished: reads.length,
+    pagesRead,
+    readsWithoutPageCount,
+    averageRating,
+    ratedBooks: ratings.length,
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Inputs
+
+const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+export function isIsoDate(value: string): boolean {
+  if (!DATE_RE.test(value)) return false;
+  const d = new Date(`${value}T00:00:00Z`);
+  return !Number.isNaN(d.getTime()) && d.toISOString().slice(0, 10) === value;
+}
+
+export function yearRange(year: number): { since: string; until: string } {
+  return { since: `${year}-01-01`, until: `${year}-12-31` };
+}
+
+/** `%term%` for `_ilike`, with the term's own `%`, `_` and `\` matched literally. */
+export function ilikePattern(term: string): string {
+  return `%${term.trim().replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+}
+
+// ---------------------------------------------------------------------------
+// Responses
+
+export type HardcoverFailure =
+  | { kind: "unauthorized" }
+  | { kind: "insufficient_scope"; scope?: string }
+  | { kind: "over_capacity" }
+  | { kind: "rate_limited" }
+  | { kind: "unavailable"; status: number }
+  | { kind: "rejected"; status: number }
+  | { kind: "graphql"; message: string };
+
+function findField(value: unknown, depth = 0): { scope?: string; code?: string } {
+  if (depth > 4 || value === null || typeof value !== "object") return {};
+  const record = value as Record<string, unknown>;
+  const found: { scope?: string; code?: string } = {};
+  for (const key of ["error", "code", "reason"]) {
+    const v = record[key];
+    if (typeof v === "string") found.code ??= v;
+  }
+  for (const key of ["scope", "required_scope", "missing_scope"]) {
+    const v = record[key];
+    if (typeof v === "string") found.scope ??= v;
+    if (Array.isArray(v) && v.every((s) => typeof s === "string")) found.scope ??= v.join(" ");
+  }
+  for (const v of Object.values(record)) {
+    if (found.scope !== undefined && found.code !== undefined) break;
+    const inner = Array.isArray(v) ? v.map((x) => findField(x, depth + 1)) : [findField(v, depth + 1)];
+    for (const i of inner) {
+      found.scope ??= i.scope;
+      found.code ??= i.code;
+    }
+  }
+  return found;
+}
+
+function mentions(body: unknown, needle: string): boolean {
+  try {
+    return JSON.stringify(body ?? "").includes(needle);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Classify a Hardcover response. Returns `undefined` when `body.data` can be
+ * used. `body` is the parsed JSON body, or undefined when it was not JSON.
+ */
+export function classifyResponse(status: number, body: unknown): HardcoverFailure | undefined {
+  if (status === 401) return { kind: "unauthorized" };
+  if (status === 429) return { kind: "rate_limited" };
+  if (status >= 500) return { kind: "unavailable", status };
+  const fields = findField(body);
+  if (fields.code === "insufficient_scope" || mentions(body, "insufficient_scope"))
+    return fields.scope === undefined ? { kind: "insufficient_scope" } : { kind: "insufficient_scope", scope: fields.scope };
+  if (fields.code === "request_exceeds_capacity" || mentions(body, "request_exceeds_capacity"))
+    return { kind: "over_capacity" };
+  if (status < 200 || status >= 300) return { kind: "rejected", status };
+  const record = body !== null && typeof body === "object" ? (body as Record<string, unknown>) : undefined;
+  const errors = record?.errors;
+  if (Array.isArray(errors) && errors.length > 0) {
+    const first = errors[0] as { message?: unknown } | undefined;
+    const message = typeof first?.message === "string" ? first.message : "Unknown GraphQL error";
+    if (/invalid.*jwt|jwt.*(expired|invalid)|unauthori[sz]ed/i.test(message)) return { kind: "unauthorized" };
+    return { kind: "graphql", message: message.slice(0, 300) };
+  }
+  if (record === undefined || record.data === null || typeof record.data !== "object") return { kind: "rejected", status };
+  return undefined;
+}
+
+/** A message for people and agents. Never contains a credential or a raw body. */
+export function failureMessage(failure: HardcoverFailure): string {
+  switch (failure.kind) {
+    case "unauthorized":
+      return "Hardcover rejected the API token (401). It may be expired or revoked: create a new one at https://hardcover.app/account/api and reconnect the Hardcover account in Executor.";
+    case "insufficient_scope":
+      return failure.scope === undefined
+        ? "The Hardcover API token is missing a required scope. Create a token with read:me, read:library and read:catalog and reconnect."
+        : `The Hardcover API token is missing the "${failure.scope}" scope. Create a token that includes ${failure.scope} (with read:me, read:library and read:catalog) and reconnect.`;
+    case "over_capacity":
+      return "Hardcover refused the request as too large (request_exceeds_capacity). Try a smaller limit.";
+    case "rate_limited":
+      return "Hardcover is rate limiting requests. Try again in a minute.";
+    case "unavailable":
+      return `Hardcover is unavailable right now (HTTP ${failure.status}). Try again later.`;
+    case "rejected":
+      return `Hardcover refused the request (HTTP ${failure.status}).`;
+    case "graphql":
+      return `Hardcover API error: ${failure.message}`;
+  }
+}
