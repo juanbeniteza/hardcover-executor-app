@@ -3,15 +3,36 @@ import {
   bearer,
   defineApp,
   defineProvider,
+  mutation,
   number,
   object,
   query,
   router,
   secrets,
   string,
+  type MutationContext,
   type QueryContext,
 } from "apps";
+import { always } from "apps/operations/approval";
 import {
+  ADD_TO_WANT_TO_READ_MUTATION,
+  BOOK_FOR_ADD_QUERY,
+  LIBRARY_ENTRIES_FOR_BOOKS_QUERY,
+  SEARCH_BOOKS_QUERY,
+  SET_RATING_MUTATION,
+  SET_STATUS_MUTATION,
+  UPDATE_PROGRESS_MUTATION,
+  USER_BOOK_FOR_WRITE_QUERY,
+  WriteRefused,
+  assertTitle,
+  mutationError,
+  parseSearchResults,
+  sanitize,
+  planProgress,
+  planStatus,
+  validateId,
+  validateRating,
+  type WriteEntry,
   CURRENTLY_READING_QUERY,
   FINISHED_READS_QUERY,
   HARDCOVER_GRAPHQL_URL,
@@ -49,6 +70,12 @@ import {
   type RawUserBook,
 } from "./hardcover.js";
 import {
+  AddToWantToReadInput,
+  RateBookInput,
+  SearchBooks,
+  SetStatusInput,
+  UpdateProgressInput,
+  WriteResult,
   CurrentlyReading,
   FindInLibrary,
   Library,
@@ -73,7 +100,9 @@ const hardcover = defineProvider({
           description: `
             In Hardcover open **Account settings → Hardcover API**
             ([hardcover.app/account/api](https://hardcover.app/account/api)) and choose **New API Key**.
-            Grant only the read scopes this app needs: \`read:me\`, \`read:library\` and \`read:catalog\`.
+            Grant the scopes this app uses: \`read:me\`, \`read:library\`, \`read:catalog\` (book search)
+            and \`write:library\` (progress, status, rating and Want to Read). Every write tool asks for your
+            approval in Executor before it changes anything; without \`write:library\` the read tools still work.
             Set an expiration you're comfortable renewing. Paste the token **without** the \`Bearer \` prefix.
           `,
         }),
@@ -112,6 +141,9 @@ const hardcover = defineProvider({
 
 const requirements = { user: { accounts: { hardcover } } };
 type Context = QueryContext<typeof requirements>;
+type WriteContext = MutationContext<typeof requirements>;
+/** What the request helpers need; both query and mutation contexts have it. */
+type ApiContext = Pick<Context, "fetch" | "signal" | "user">;
 
 // ---------------------------------------------------------------------------
 // Request helpers
@@ -146,7 +178,7 @@ function firstMe<T>(body: unknown): T {
   return first as T;
 }
 
-async function graphql<T>(ctx: Context, document: string, variables: Record<string, unknown> = {}): Promise<T> {
+async function graphql<T>(ctx: ApiContext, document: string, variables: Record<string, unknown> = {}): Promise<T> {
   const account = ctx.user.accounts.hardcover;
   const response = await ctx.fetch(HARDCOVER_GRAPHQL_URL, {
     method: "POST",
@@ -165,7 +197,7 @@ async function graphql<T>(ctx: Context, document: string, variables: Record<stri
   return (body as { data: T }).data;
 }
 
-async function me<T>(ctx: Context, document: string, variables?: Record<string, unknown>): Promise<T> {
+async function me<T>(ctx: ApiContext, document: string, variables?: Record<string, unknown>): Promise<T> {
   return firstMe<T>({ data: await graphql<{ me: unknown }>(ctx, document, variables) });
 }
 
@@ -386,12 +418,241 @@ export const readingStats = query(
   },
 );
 
+// ---------------------------------------------------------------------------
+// Catalog search (read-only)
+
+export const searchBooks = query(
+  {
+    title: "Search books",
+    description:
+      "Search the Hardcover catalog for books by title, author, series or ISBN. Returns bookId, title, authors and year, and whether each is already in your library (with its userBookId and status). Use a result's bookId and exact title with addToWantToRead. Needs the read:catalog scope.",
+    input: object({
+      query: string({ minLength: 1, description: "Search text, e.g. 'piranesi' or 'susanna clarke'" }),
+      limit: number({ description: "Maximum results, 1–25 (default 10)" }).default(10),
+    }),
+    output: SearchBooks,
+  },
+  async (ctx: Context, { query: text, limit }) => {
+    const term = text.trim();
+    if (term === "") throw new Error("query must not be empty.");
+    const data = await graphql<{ search: { error?: string | null; results?: unknown } | null }>(ctx, SEARCH_BOOKS_QUERY, {
+      query: term,
+      perPage: intInRange("limit", limit, 1, 25),
+    });
+    if (data.search === null || data.search === undefined) throw new Error("Hardcover returned no search result.");
+    if (typeof data.search.error === "string" && data.search.error !== "")
+      throw new Error(`Hardcover search failed: ${sanitize(data.search.error)}`);
+    const hits = parseSearchResults(data.search?.results);
+    const owned = new Map<number, { userBookId: number; status: string }>();
+    if (hits.length > 0) {
+      const user = await me<{ user_books: Array<{ id: number; book_id: number; status_id: number }> }>(
+        ctx,
+        LIBRARY_ENTRIES_FOR_BOOKS_QUERY,
+        { bookIds: hits.map((hit) => hit.bookId) },
+      );
+      for (const entry of user.user_books)
+        owned.set(entry.book_id, { userBookId: entry.id, status: statusKeyFromId(entry.status_id) });
+    }
+    return {
+      query: term,
+      books: hits.map((hit) => compact({ ...hit, inLibrary: owned.get(hit.bookId) })),
+    };
+  },
+);
+
+// ---------------------------------------------------------------------------
+// Writes. Each needs write:library and the user's approval in Executor, whose
+// prompt shows the arguments: id, then bookTitle, then the change. Every tool
+// re-reads the entry and refuses unless bookTitle is that id's real title.
+
+const WRITE_NOTE =
+  "Requires your approval in Executor and the write:library scope. Take userBookId and bookTitle together from currentlyReading, library, findInLibrary or searchBooks; the call is refused unless bookTitle matches.";
+
+async function loadEntry(ctx: ApiContext, userBookId: number, bookTitle: string): Promise<WriteEntry> {
+  const id = validateId("userBookId", userBookId);
+  const user = await me<{ user_books: WriteEntry[] }>(ctx, USER_BOOK_FOR_WRITE_QUERY, { userBookId: id });
+  const entry = user.user_books[0];
+  if (entry === undefined)
+    throw new WriteRefused(`userBookId ${id} is not in your Hardcover library. Nothing was changed.`);
+  assertTitle(bookTitle, entry.book.title, `userBookId ${id}`);
+  return entry;
+}
+
+async function write<T>(ctx: ApiContext, field: string, document: string, variables: Record<string, unknown>): Promise<T> {
+  const data = await graphql<Record<string, unknown>>(ctx, document, variables);
+  const failed = mutationError(field, data);
+  if (failed !== undefined) throw new Error(failed);
+  return data[field] as T;
+}
+
+function title(entry: WriteEntry): string {
+  return entry.book.title ?? "Untitled";
+}
+
+export const updateProgress = mutation(
+  {
+    title: "Update reading progress",
+    description: `Set the current page (or seconds listened, for audiobooks) on the open read of a book you're reading. Refused if the page is past the edition's last page. Saving the very last page finishes the read and marks the book Read, so that needs confirmFinish: true. ${WRITE_NOTE}`,
+    input: UpdateProgressInput,
+    output: WriteResult,
+    approval: always(),
+  },
+  async (ctx: WriteContext, { userBookId, bookTitle, page, seconds, confirmFinish }) => {
+    const entry = await loadEntry(ctx, userBookId, bookTitle);
+    const plan = planProgress(entry, { page, seconds, confirmFinish });
+    const result = await write<{
+      user_book_read?: { progress_pages?: number | null; progress_seconds?: number | null; finished_at?: string | null } | null;
+    }>(ctx, "update_user_book_read", UPDATE_PROGRESS_MUTATION, { readId: plan.readId, object: plan.object });
+    const read = result.user_book_read;
+    return compact({
+      changed: true,
+      summary: plan.summary,
+      userBookId: entry.id,
+      bookId: entry.book.id,
+      title: title(entry),
+      progressPages: read?.progress_pages ?? undefined,
+      progressSeconds: read?.progress_seconds ?? undefined,
+      finished: read === null || read === undefined ? plan.finishes : read.finished_at !== null && read.finished_at !== undefined,
+    });
+  },
+);
+
+export const setStatus = mutation(
+  {
+    title: "Change reading status",
+    description: `Change a library book's status to want_to_read, currently_reading, read, paused or did_not_finish. Hardcover starts or finishes reads itself: currently_reading on a finished book starts a re-read, and read finishes the open read. ${WRITE_NOTE}`,
+    input: SetStatusInput,
+    output: WriteResult,
+    approval: always(),
+  },
+  async (ctx: WriteContext, { userBookId, bookTitle, status }) => {
+    const entry = await loadEntry(ctx, userBookId, bookTitle);
+    const plan = planStatus(entry, status);
+    if (plan === undefined)
+      return {
+        changed: false,
+        summary: `'${title(entry)}' is already ${statusLabelFromId(entry.status_id)}; nothing changed.`,
+        userBookId: entry.id,
+        bookId: entry.book.id,
+        title: title(entry),
+        status: statusKeyFromId(entry.status_id),
+      };
+    const result = await write<{ user_book?: { status_id?: number } | null }>(ctx, "update_user_book", SET_STATUS_MUTATION, {
+      userBookId: entry.id,
+      statusId: plan.statusId,
+    });
+    return {
+      changed: true,
+      summary: plan.summary,
+      userBookId: entry.id,
+      bookId: entry.book.id,
+      title: title(entry),
+      status: statusKeyFromId(result.user_book?.status_id ?? plan.statusId),
+    };
+  },
+);
+
+export const rateBook = mutation(
+  {
+    title: "Rate a book",
+    description: `Set or change your rating of a book in your library, from 0.5 to 5 in steps of 0.5. ${WRITE_NOTE}`,
+    input: RateBookInput,
+    output: WriteResult,
+    approval: always(),
+  },
+  async (ctx: WriteContext, { userBookId, bookTitle, rating }) => {
+    const value = validateRating(rating);
+    const entry = await loadEntry(ctx, userBookId, bookTitle);
+    const before = toNumber(entry.rating);
+    if (before === value)
+      return {
+        changed: false,
+        summary: `'${title(entry)}' is already rated ${value}; nothing changed.`,
+        userBookId: entry.id,
+        bookId: entry.book.id,
+        title: title(entry),
+        rating: value,
+      };
+    const result = await write<{ user_book?: { rating?: number | string | null } | null }>(
+      ctx,
+      "update_user_book",
+      SET_RATING_MUTATION,
+      { userBookId: entry.id, rating: value },
+    );
+    return {
+      changed: true,
+      summary: `Rate '${title(entry)}' ${value}${before === undefined ? "" : ` (was ${before})`}.`,
+      userBookId: entry.id,
+      bookId: entry.book.id,
+      title: title(entry),
+      rating: toNumber(result.user_book?.rating) ?? value,
+    };
+  },
+);
+
+export const addToWantToRead = mutation(
+  {
+    title: "Add to Want to Read",
+    description:
+      "Add a catalog book to your library as Want to Read. Take bookId and bookTitle from searchBooks. Refused if the book is already in your library (the error says its current status). Requires your approval in Executor and the read:catalog and write:library scopes.",
+    input: AddToWantToReadInput,
+    output: WriteResult,
+    approval: always(),
+  },
+  async (ctx: WriteContext, { bookId, bookTitle }) => {
+    const id = validateId("bookId", bookId);
+    const data = await graphql<{
+      books: Array<{ id: number; title?: string | null }>;
+      me: Array<{ user_books: Array<{ id: number; status_id: number }> }> | null;
+    }>(ctx, BOOK_FOR_ADD_QUERY, { bookId: id });
+    const book = data.books[0];
+    if (book === undefined) throw new WriteRefused(`bookId ${id} is not in the Hardcover catalog. Nothing was changed.`);
+    assertTitle(bookTitle, book.title, `bookId ${id}`);
+    const existing = firstMe<{ user_books: Array<{ id: number; status_id: number }> }>({ data }).user_books[0];
+    if (existing !== undefined)
+      throw new WriteRefused(
+        `'${book.title}' is already in your library as ${statusLabelFromId(existing.status_id)} (userBookId ${existing.id}). Nothing was changed; use setStatus to change its status.`,
+      );
+    const result = await write<{ id?: number | null; user_book?: { id?: number; status_id?: number } | null }>(
+      ctx,
+      "insert_user_book",
+      ADD_TO_WANT_TO_READ_MUTATION,
+      { bookId: id },
+    );
+    const userBookId = result.user_book?.id ?? result.id;
+    if (typeof userBookId !== "number")
+      throw new Error("Hardcover accepted the request but returned no library entry; check your Want to Read shelf.");
+    return {
+      changed: true,
+      summary: `Add '${book.title ?? "Untitled"}' to Want to Read.`,
+      userBookId,
+      bookId: id,
+      title: book.title ?? "Untitled",
+      status: statusKeyFromId(result.user_book?.status_id ?? 1),
+    };
+  },
+);
+
 export default defineApp(requirements, {
   tools: router(
-    { currentlyReading, library, recentlyFinished, readingStats, findInLibrary },
+    {
+      currentlyReading,
+      library,
+      recentlyFinished,
+      readingStats,
+      findInLibrary,
+      searchBooks,
+      updateProgress,
+      setStatus,
+      rateBook,
+      addToWantToRead,
+    },
     {
       title: "Hardcover reading",
-      description: "Read-only access to your Hardcover.app library, progress and reading stats.",
+      description:
+        "Your Hardcover.app library, progress and reading stats, plus catalog search. Writes (progress, status, rating, Want to Read) each need your approval.",
+      instructions:
+        "Read before you write. Get userBookId/bookId and the exact title from currentlyReading, library, findInLibrary or searchBooks, and pass that title as bookTitle: every write is refused if it doesn't match. Never guess ids. updateProgress on the last page finishes the book and needs confirmFinish: true.",
     },
   ),
 });

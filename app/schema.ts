@@ -83,3 +83,85 @@ export const ReadingStats = object({
   ratedBooks: number(),
   truncated: boolean({ description: "True if the year had more reads than the app pages through" }),
 });
+
+// ---------------------------------------------------------------------------
+// Catalog search
+
+export const SearchBooks = object({
+  query: string(),
+  books: array(
+    object({
+      bookId: number({ description: "Hardcover book id; pass it with the title to addToWantToRead" }),
+      title: string(),
+      authors: array(string()),
+      releaseYear: number().optional(),
+      pages: number().optional(),
+      coverUrl: string().optional(),
+      url: string().optional(),
+      usersCount: number({ description: "Hardcover users who saved this book" }).optional(),
+      inLibrary: object({
+        userBookId: number(),
+        status: string(),
+      }).optional(),
+    }),
+  ),
+});
+
+// ---------------------------------------------------------------------------
+// Write inputs. Executor's approval prompt shows these arguments as JSON in
+// this order, so each starts with the id, then the book's title, then the
+// change in human terms. Tools refuse unless bookTitle is the id's real title.
+
+const bookTitle = string({
+  minLength: 1,
+  description:
+    "The book's exact title as the read tools return it (case, accents and spacing are ignored). The write is refused unless it matches the id.",
+});
+const userBookId = number({
+  description: "userBookId of the library entry, from currentlyReading, library, findInLibrary or searchBooks",
+});
+
+export const UpdateProgressFields = {
+  userBookId,
+  bookTitle,
+  page: number({ description: "The page you're on now (print and ebooks). Give this or seconds." }).optional(),
+  seconds: number({ description: "Seconds listened so far (audiobooks). Give this or page." }).optional(),
+  confirmFinish: boolean({
+    description:
+      "Required, and only allowed, when page or seconds is the very end: that finishes the read and marks the book Read.",
+  }).optional(),
+};
+export const UpdateProgressInput = object(UpdateProgressFields);
+
+export const SetStatusFields = {
+  userBookId,
+  bookTitle,
+  status: string({ description: "New status: want_to_read, currently_reading, read, paused or did_not_finish" }),
+};
+export const SetStatusInput = object(SetStatusFields);
+
+export const RateBookFields = {
+  userBookId,
+  bookTitle,
+  rating: number({ description: "Your rating from 0.5 to 5, in steps of 0.5" }),
+};
+export const RateBookInput = object(RateBookFields);
+
+export const AddToWantToReadFields = {
+  bookId: number({ description: "Hardcover book id from searchBooks" }),
+  bookTitle,
+};
+export const AddToWantToReadInput = object(AddToWantToReadFields);
+
+export const WriteResult = object({
+  changed: boolean({ description: "False when nothing needed to change" }),
+  summary: string({ description: "What changed, in words" }),
+  userBookId: number(),
+  bookId: number(),
+  title: string(),
+  status: string().optional(),
+  rating: number().optional(),
+  progressPages: number().optional(),
+  progressSeconds: number().optional(),
+  finished: boolean().optional(),
+});

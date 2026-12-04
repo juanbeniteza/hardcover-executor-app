@@ -204,6 +204,106 @@ query HardcoverStatusCounts {
   }
 }`;
 
+export const SEARCH_BOOKS_QUERY = `
+query HardcoverSearchBooks($query: String!, $perPage: Int!) {
+  search(query: $query, query_type: "Book", per_page: $perPage, page: 1) {
+    error
+    ids
+    results
+  }
+}`;
+
+/** Which of these books are already in the caller's library. */
+export const LIBRARY_ENTRIES_FOR_BOOKS_QUERY = `
+query HardcoverLibraryEntriesForBooks($bookIds: [Int!]!) {
+  me {
+    id
+    user_books(where: { book_id: { _in: $bookIds } }) {
+      id
+      book_id
+      status_id
+    }
+  }
+}`;
+
+/** A library entry a write will change, with its open read. Scoped to `me`, so only the caller's own. */
+export const USER_BOOK_FOR_WRITE_QUERY = `
+query HardcoverUserBookForWrite($userBookId: Int!) {
+  me {
+    id
+    user_books(where: { id: { _eq: $userBookId } }, limit: 1) {
+      id
+      status_id
+      rating
+      book { id title pages }
+      edition { pages audio_seconds }
+      user_book_reads(where: { finished_at: { _is_null: true } }, order_by: { id: desc }, limit: 1) {
+        id
+        started_at
+        edition_id
+        progress_pages
+        progress_seconds
+        edition { pages audio_seconds }
+      }
+    }
+  }
+}`;
+
+/** The catalog book `addToWantToRead` adds, and whether the caller already has it. */
+export const BOOK_FOR_ADD_QUERY = `
+query HardcoverBookForAdd($bookId: Int!) {
+  books(where: { id: { _eq: $bookId } }, limit: 1) {
+    id
+    title
+    slug
+  }
+  me {
+    id
+    user_books(where: { book_id: { _eq: $bookId } }, limit: 1) {
+      id
+      status_id
+    }
+  }
+}`;
+
+// Mutations. These four, and only these, are allowed by scripts/validate-graphql.mjs.
+
+export const UPDATE_PROGRESS_MUTATION = `
+mutation HardcoverUpdateProgress($readId: Int!, $object: DatesReadInput!) {
+  update_user_book_read(id: $readId, object: $object) {
+    error
+    id
+    user_book_read { id started_at finished_at progress_pages progress_seconds }
+  }
+}`;
+
+export const SET_STATUS_MUTATION = `
+mutation HardcoverSetStatus($userBookId: Int!, $statusId: Int!) {
+  update_user_book(id: $userBookId, object: { status_id: $statusId }) {
+    error
+    id
+    user_book { id status_id }
+  }
+}`;
+
+export const SET_RATING_MUTATION = `
+mutation HardcoverSetRating($userBookId: Int!, $rating: numeric!) {
+  update_user_book(id: $userBookId, object: { rating: $rating }) {
+    error
+    id
+    user_book { id rating }
+  }
+}`;
+
+export const ADD_TO_WANT_TO_READ_MUTATION = `
+mutation HardcoverAddToWantToRead($bookId: Int!) {
+  insert_user_book(object: { book_id: $bookId, status_id: 1 }) {
+    error
+    id
+    user_book { id status_id book { id title } }
+  }
+}`;
+
 /** Every document the app sends, for schema validation. */
 export const ALL_DOCUMENTS = {
   ME_QUERY,
@@ -213,7 +313,23 @@ export const ALL_DOCUMENTS = {
   USER_BOOKS_BY_ID_QUERY,
   FINISHED_READS_QUERY,
   STATUS_COUNTS_QUERY,
+  SEARCH_BOOKS_QUERY,
+  LIBRARY_ENTRIES_FOR_BOOKS_QUERY,
+  USER_BOOK_FOR_WRITE_QUERY,
+  BOOK_FOR_ADD_QUERY,
+  UPDATE_PROGRESS_MUTATION,
+  SET_STATUS_MUTATION,
+  SET_RATING_MUTATION,
+  ADD_TO_WANT_TO_READ_MUTATION,
 } as const;
+
+/** The only mutations the app may send: operation name → allowed root fields. */
+export const APPROVED_MUTATIONS: Readonly<Record<string, readonly string[]>> = {
+  HardcoverUpdateProgress: ["update_user_book_read"],
+  HardcoverSetStatus: ["update_user_book"],
+  HardcoverSetRating: ["update_user_book"],
+  HardcoverAddToWantToRead: ["insert_user_book"],
+};
 
 // ---------------------------------------------------------------------------
 // Raw response shapes (only the fields the documents select)
@@ -689,5 +805,208 @@ export function failureMessage(failure: HardcoverFailure): string {
       return `Hardcover refused the request (HTTP ${failure.status}).${suffix(failure.detail)}`;
     case "graphql":
       return `Hardcover API error: ${failure.message}`;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Writes: pure checks run before any mutation is sent
+
+/** A refusal before writing: bad input, or the input doesn't describe the real book. */
+export class WriteRefused extends Error {
+  override readonly name = "WriteRefused";
+}
+
+/** True when `given` is the book's real title, ignoring case, accents and whitespace. */
+export function titlesMatch(given: string, actual: string | null | undefined): boolean {
+  return typeof actual === "string" && normalizeTitle(given) !== "" && normalizeTitle(given) === normalizeTitle(actual);
+}
+
+export function assertTitle(given: string, actual: string | null | undefined, idLabel: string): void {
+  if (!titlesMatch(given, actual))
+    throw new WriteRefused(
+      `bookTitle "${given}" does not match ${idLabel}, which is "${actual ?? "untitled"}". ` +
+        "Nothing was changed. Take the id and title together from currentlyReading, library, findInLibrary or searchBooks.",
+    );
+}
+
+/** Ratings Hardcover accepts: 0.5 to 5 in half steps. */
+export function validateRating(rating: number): number {
+  if (!Number.isFinite(rating) || rating < 0.5 || rating > 5 || !Number.isInteger(rating * 2))
+    throw new WriteRefused(`rating must be 0.5 to 5 in steps of 0.5 (got ${rating}).`);
+  return rating;
+}
+
+export function validateId(name: string, value: number): number {
+  if (!Number.isInteger(value) || value <= 0) throw new WriteRefused(`${name} must be a positive whole number.`);
+  return value;
+}
+
+/** A library entry as USER_BOOK_FOR_WRITE_QUERY returns it. */
+export interface WriteEntry {
+  id: number;
+  status_id: number;
+  rating?: RawNumeric;
+  book: { id: number; title?: string | null; pages?: number | null };
+  edition?: RawEdition | null;
+  user_book_reads?: Array<{
+    id: number;
+    started_at?: string | null;
+    edition_id?: number | null;
+    progress_pages?: number | null;
+    progress_seconds?: number | null;
+    edition?: RawEdition | null;
+  }> | null;
+}
+
+export interface ProgressInput {
+  page?: number;
+  seconds?: number;
+  confirmFinish?: boolean;
+}
+
+export interface ProgressPlan {
+  readId: number;
+  /** The DatesReadInput sent to update_user_book_read. */
+  object: { progress_pages?: number; progress_seconds?: number; started_at?: string; edition_id?: number };
+  unit: "page" | "seconds";
+  value: number;
+  total?: number;
+  finishes: boolean;
+  summary: string;
+}
+
+function formatSeconds(total: number): string {
+  const h = Math.floor(total / 3600);
+  const m = Math.floor((total % 3600) / 60);
+  return h > 0 ? `${h}h ${String(m).padStart(2, "0")}m` : `${m}m`;
+}
+
+/**
+ * Check a progress update against the open read and build the mutation input.
+ * Refuses: no open read, both or neither of page/seconds, a value past the end,
+ * reaching the end without `confirmFinish: true`, or `confirmFinish` before the end.
+ */
+export function planProgress(entry: WriteEntry, input: ProgressInput): ProgressPlan {
+  const title = entry.book.title ?? "Untitled";
+  const read = entry.user_book_reads?.[0];
+  if (read === undefined)
+    throw new WriteRefused(
+      `'${title}' has no open read to update. Set its status to currently_reading first (setStatus), then update progress.`,
+    );
+  if ((input.page === undefined) === (input.seconds === undefined))
+    throw new WriteRefused("Give exactly one of page (for print and ebooks) or seconds (for audiobooks).");
+  const unit: "page" | "seconds" = input.page !== undefined ? "page" : "seconds";
+  const value = (input.page ?? input.seconds) as number;
+  if (!Number.isInteger(value) || value < 0) throw new WriteRefused(`${unit} must be a whole number of 0 or more.`);
+  const total =
+    unit === "page"
+      ? totalPages(read, entry)
+      : positive(read.edition?.audio_seconds) ?? positive(entry.edition?.audio_seconds);
+  if (total !== undefined && value > total)
+    throw new WriteRefused(
+      unit === "page"
+        ? `page ${value} is past the end of '${title}', which has ${total} pages in this edition.`
+        : `seconds ${value} is past the end of '${title}', which is ${total} seconds long.`,
+    );
+  const finishes = total !== undefined && value === total;
+  if (finishes && input.confirmFinish !== true)
+    throw new WriteRefused(
+      `${unit === "page" ? `Page ${value}` : `${value} seconds`} is the end of '${title}': saving it finishes the read and marks the book Read. ` +
+        "Call again with confirmFinish: true to do that.",
+    );
+  if (!finishes && input.confirmFinish === true)
+    throw new WriteRefused(
+      `confirmFinish is only for the last ${unit === "page" ? `page (${total ?? "unknown"})` : "second"}; ${value} does not finish '${title}'. Leave it out.`,
+    );
+  const object = compact({
+    progress_pages: unit === "page" ? value : undefined,
+    progress_seconds: unit === "seconds" ? value : undefined,
+    // Keep the read's start date and edition as they are.
+    started_at: text(read.started_at),
+    edition_id: typeof read.edition_id === "number" ? read.edition_id : undefined,
+  });
+  const where =
+    unit === "page"
+      ? `page ${value}${total === undefined ? "" : ` of ${total}`}`
+      : `${formatSeconds(value)}${total === undefined ? "" : ` of ${formatSeconds(total)}`}`;
+  const summary = `Set progress on '${title}' to ${where}${finishes ? " (finishes the read and marks it Read)" : ""}.`;
+  return compact({ readId: read.id, object, unit, value, total, finishes, summary });
+}
+
+/** The status change to send, or `undefined` when the entry already has it. */
+export function planStatus(entry: WriteEntry, statusKey: string): { statusId: number; summary: string } | undefined {
+  const key = statusKey.trim().toLowerCase();
+  const statusId = (LIBRARY_STATUS_KEYS as readonly string[]).includes(key) ? statusIdFromKey(key) : undefined;
+  if (statusId === undefined)
+    throw new WriteRefused(`Unknown status "${statusKey}". Use one of: ${LIBRARY_STATUS_KEYS.join(", ")}.`);
+  if (entry.status_id === statusId) return undefined;
+  const title = entry.book.title ?? "Untitled";
+  return {
+    statusId,
+    summary: `Change '${title}' from ${statusLabelFromId(entry.status_id)} to ${statusLabelFromId(statusId)}.`,
+  };
+}
+
+/**
+ * The failure in a write's payload: GraphQL `errors` and the mutation's own
+ * `error` field. Returns a sanitized message, or undefined when it succeeded.
+ */
+export function mutationError(field: string, data: unknown): string | undefined {
+  const payload = (data as Record<string, unknown> | null | undefined)?.[field];
+  if (payload === null || payload === undefined) return `Hardcover returned no result for ${field}; nothing is known to have changed.`;
+  const error = (payload as { error?: unknown }).error;
+  if (error === null || error === undefined || error === "") return undefined;
+  const textValue = typeof error === "string" ? error : JSON.stringify(error);
+  return `Hardcover refused ${field}: ${sanitize(textValue)}`;
+}
+
+// ---------------------------------------------------------------------------
+// Catalog search
+
+export interface SearchHit {
+  bookId: number;
+  title: string;
+  authors: string[];
+  releaseYear?: number;
+  pages?: number;
+  coverUrl?: string;
+  url?: string;
+  usersCount?: number;
+}
+
+/** Books from `search(...).results`, a Typesense response (`hits[].document`). */
+export function parseSearchResults(results: unknown): SearchHit[] {
+  const parsed = typeof results === "string" ? safeJson(results) : results;
+  const hits = (parsed as { hits?: unknown } | null | undefined)?.hits;
+  if (!Array.isArray(hits)) return [];
+  const out: SearchHit[] = [];
+  for (const hit of hits) {
+    const doc = (hit as { document?: Record<string, unknown> } | null)?.document;
+    if (doc === undefined || doc === null) continue;
+    const bookId = Number(doc.id);
+    if (!Number.isInteger(bookId) || bookId <= 0) continue;
+    const slug = typeof doc.slug === "string" && doc.slug !== "" ? doc.slug : undefined;
+    const image = doc.image as { url?: unknown } | null | undefined;
+    out.push(
+      compact({
+        bookId,
+        title: typeof doc.title === "string" && doc.title !== "" ? doc.title : "Untitled",
+        authors: Array.isArray(doc.author_names) ? doc.author_names.filter((a): a is string => typeof a === "string") : [],
+        releaseYear: typeof doc.release_year === "number" ? doc.release_year : undefined,
+        pages: positive(typeof doc.pages === "number" ? doc.pages : undefined),
+        coverUrl: typeof image?.url === "string" && image.url !== "" ? image.url : undefined,
+        url: slug === undefined ? undefined : `https://hardcover.app/books/${slug}`,
+        usersCount: typeof doc.users_count === "number" ? doc.users_count : undefined,
+      }),
+    );
+  }
+  return out;
+}
+
+function safeJson(value: string): unknown {
+  try {
+    return JSON.parse(value) as unknown;
+  } catch {
+    return undefined;
   }
 }

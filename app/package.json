@@ -1,8 +1,9 @@
 {
   "name": "hardcover",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Read-only Hardcover.app reading tools and dashboard",
+  "description": "Hardcover.app reading tools (reads, catalog search and approval-gated writes) and a read-only dashboard",
   "dependencies": {
     "apps": "0.0.1-beta.148",
     "react": "19.3.0",
